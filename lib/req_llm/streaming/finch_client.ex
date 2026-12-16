@@ -357,8 +357,17 @@ defmodule ReqLLM.Streaming.FinchClient do
 
   # Finch.stream/5 with this process as the owner of an async request.
   defp async_stream(request, finch_name, acc, callback, opts) do
-    ref = Finch.async_request(request, finch_name, opts)
-    receive_async(ref, acc, callback, fail_safe_timeout(opts[:receive_timeout]))
+    case start_async(request, finch_name, opts) do
+      {:ok, ref} -> receive_async(ref, acc, callback, fail_safe_timeout(opts[:receive_timeout]))
+      {:error, error} -> {:error, error, acc}
+    end
+  end
+
+  # Finch.stream/5 returns a missing pool as an error, which Retry retries. This raises it.
+  defp start_async(request, finch_name, opts) do
+    {:ok, Finch.async_request(request, finch_name, opts)}
+  rescue
+    error in Finch.Error -> {:error, error}
   end
 
   defp receive_async(ref, acc, callback, fail_safe_timeout) do
