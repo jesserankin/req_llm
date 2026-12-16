@@ -9,7 +9,7 @@ defmodule ReqLLM.Streaming.FinchClient do
   ## Responsibilities
 
   - Build Finch.Request using provider-specific stream attachment
-  - Start supervised Task that calls Finch.stream/5 with callback
+  - Start supervised Task that runs the Finch request with callback
   - Forward all HTTP events to StreamServer via GenServer.call
   - Handle connection errors and forward to StreamServer
   - Return HTTPContext for fixture capture
@@ -18,6 +18,13 @@ defmodule ReqLLM.Streaming.FinchClient do
   Concurrent requests wait for pool startup on the current node.
   Automatic pool creation at checkout is disabled for these requests. This
   prevents a stopped pool from being replaced with default connection settings.
+
+  ## Cancellation
+
+  StreamServer cancels a stream by killing its task. On an HTTP/1 pool the task
+  holds the connection, so `Finch.stream/5` ends with it. An HTTP/2 pool owns the
+  connection and monitors only the callers of `Finch.async_request/3`: the request
+  runs that way there, so the pool resets the stream when the task is killed.
 
   ## HTTPContext
 
@@ -56,7 +63,7 @@ defmodule ReqLLM.Streaming.FinchClient do
     * `{:ok, task_pid, http_context, canonical_json}` - Successfully started streaming task
     * `{:error, reason}` - Failed to start streaming
 
-  The returned task will handle the Finch.stream/5 call and forward all HTTP events
+  The returned task will run the Finch request and forward all HTTP events
   to the StreamServer. The HTTPContext provides minimal metadata for fixture capture.
   """
   @spec start_stream(
@@ -335,8 +342,45 @@ defmodule ReqLLM.Streaming.FinchClient do
         opts
       end
 
-    Finch.stream(%{request | private: private}, finch_name, acc, callback, opts)
+    stream_fun = if http1_pool?(request, finch_name), do: &Finch.stream/5, else: &async_stream/5
+    stream_fun.(%{request | private: private}, finch_name, acc, callback, opts)
   end
+
+  # Finch runs a pool that allows HTTP/1 as an HTTP/1 pool. A pool whose protocols are
+  # not known here counts as HTTP/2, because async_stream/5 is cancelled on both.
+  defp http1_pool?(request, finch_name) do
+    case get_pool_protocols(request, finch_name) do
+      {:ok, protocols} -> :http1 in protocols
+      {:error, _reason} -> false
+    end
+  end
+
+  # Finch.stream/5 with this process as the owner of an async request.
+  defp async_stream(request, finch_name, acc, callback, opts) do
+    ref = Finch.async_request(request, finch_name, opts)
+    receive_async(ref, acc, callback, fail_safe_timeout(opts[:receive_timeout]))
+  end
+
+  defp receive_async(ref, acc, callback, fail_safe_timeout) do
+    receive do
+      {^ref, :done} ->
+        {:ok, acc}
+
+      {^ref, {:error, error}} ->
+        {:error, error, acc}
+
+      {^ref, event} ->
+        receive_async(ref, callback.(event, acc), callback, fail_safe_timeout)
+    after
+      fail_safe_timeout ->
+        Finch.cancel_async_request(ref)
+        {:error, Finch.Error.exception(:request_timeout), acc}
+    end
+  end
+
+  # The pool enforces :receive_timeout. This only ends the wait when its message is lost.
+  defp fail_safe_timeout(:infinity), do: :infinity
+  defp fail_safe_timeout(receive_timeout), do: max(receive_timeout * 2, 2_000)
 
   defp ensure_connection_pool(finch_name, pool, pool_options) do
     case Finch.find_pool(finch_name, pool) do
